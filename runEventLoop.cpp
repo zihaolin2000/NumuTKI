@@ -65,12 +65,8 @@ enum ErrorCodes
 #include "PlotUtils/Hist2DWrapper.h"
 #include "PlotUtils/MacroUtil.h"
 #include "PlotUtils/MnvPlotter.h"
-// Replace CC inclusive cuts with CCQE nu cuts from NumuTKI.
-// -- Ziggy
-// #include "PlotUtils/CCInclusiveCuts.h"
-// #include "PlotUtils/CCInclusiveSignal.h"
-#include "cuts/NumuTKICuts.h"
-#include "cuts/NumuTKISignal.h"
+#include "PlotUtils/CCInclusiveCuts.h"
+#include "PlotUtils/CCInclusiveSignal.h"
 #include "PlotUtils/CrashOnROOTMessage.h" //Sets up ROOT's debug callbacks by itself
 #include "PlotUtils/Cutter.h"
 #include "PlotUtils/Model.h"
@@ -79,12 +75,11 @@ enum ErrorCodes
 #include "PlotUtils/LowRecoil2p2hReweighter.h"
 #include "PlotUtils/RPAReweighter.h"
 #include "PlotUtils/MINOSEfficiencyReweighter.h"
+#include "PlotUtils/ZExpansionReweighter.h" // Added for v4.4.1
+#include "PlotUtils/FSIReweighter.h" // Added for v4.4.1
+
 #include "PlotUtils/TargetUtils.h"
 #pragma GCC diagnostic pop
-
-// CCQELikeBDTReweighter includes -- Ziggy
-#include "reweight/CCQELikeBDTReweighter.h"
-#include "reweight/ElasticFSIReweighter.h" // Elastic FSI bug events reweight -- Ziggy 
 
 //ROOT includes
 #include "TParameter.h"
@@ -92,12 +87,6 @@ enum ErrorCodes
 //c++ includes
 #include <iostream>
 #include <cstdlib> //getenv()
-#include <map>
-#include <string>
-
-int BDTon(0); // Make BDTon, category global variables -- 2026/3/12
-int category(-1);
-const double entries_portion(1.0); // Only do a portion of the entries
 
 //==============================================================================
 // Loop and Fill
@@ -109,15 +98,13 @@ void LoopAndFillEventSelection(
     std::vector<Variable2D*> vars2D,
     std::vector<Study*> studies,
     PlotUtils::Cutter<CVUniverse, MichelEvent>& michelcuts,
-    PlotUtils::Model<CVUniverse, MichelEvent>& model,
-    PlotUtils::Model<CVUniverse, MichelEvent>& modelPreBDT)
+    PlotUtils::Model<CVUniverse, MichelEvent>& model)
 {
   assert(!error_bands["cv"].empty() && "\"cv\" error band is empty!  Can't set Model weight.");
   auto& cvUniv = error_bands["cv"].front();
 
   std::cout << "Starting MC reco loop...\n";
-  // const int nEntries = chain->GetEntries();
-  const int nEntries = (int)(chain->GetEntries() * entries_portion);
+  const int nEntries = chain->GetEntries();
   for (int i=0; i<nEntries; ++i)
   {
     if(i%1000==0) std::cout << i << " / " << nEntries << "\r" <<std::flush;
@@ -126,7 +113,6 @@ void LoopAndFillEventSelection(
     cvUniv->SetEntry(i);
     model.SetEntry(*cvUniv, cvEvent);
     const double cvWeight = model.GetWeight(*cvUniv, cvEvent);
-    modelPreBDT.SetEntry(*cvUniv, cvEvent); // SetEntry of pre BDT model for bookkeeping -- Ziggy
 
     //=========================================
     // Systematics loop(s)
@@ -146,9 +132,6 @@ void LoopAndFillEventSelection(
         //weight is ignored in isMCSelected() for all but the CV Universe.
         if (!michelcuts.isMCSelected(*universe, myevent, cvWeight).all()) continue; //all is another function that will later help me with sidebands
         const double weight = model.GetWeight(*universe, myevent); //Only calculate the per-universe weight for events that will actually use it.
-        double weightPreBDT(1.0);
-        if(BDTon)
-          weightPreBDT = modelPreBDT.GetWeight(*universe, myevent); // Get pre BDT weight -- 2026/2/20 Ziggy
         for(auto& var: vars) var->selectedMCReco->FillUniverse(universe, var->GetRecoValue(*universe), weight); //"Fake data" for closure
 
         const bool isSignal = michelcuts.isSignal(*universe, weight);
@@ -163,14 +146,6 @@ void LoopAndFillEventSelection(
             var->efficiencyNumerator->FillUniverse(universe, var->GetTrueValue(*universe), weight);
             var->migration->FillUniverse(universe, var->GetRecoValue(*universe), var->GetTrueValue(*universe), weight);
             var->selectedSignalReco->FillUniverse(universe, var->GetRecoValue(*universe), weight); //Efficiency numerator in reco variables.  Useful for warping studies.
-            if(BDTon)
-            {
-              // var->dMerr2->FillUniverse(universe, var->GetRecoValue(*universe), var->GetTrueValue(*universe), (weight - weightPreBDT)*(weight - weightPreBDT));
-              // Use these matrices to store w0*w1, w0*w0, w1*w1 (so to calculate covariance)
-              var->sum_w0w1->FillUniverse(universe, var->GetRecoValue(*universe), var->GetTrueValue(*universe), weight * weightPreBDT);
-              // var->sum_w0w0->FillUniverse(universe, var->GetRecoValue(*universe), var->GetTrueValue(*universe), weightPreBDT * weightPreBDT);
-              // var->sum_w1w1->FillUniverse(universe, var->GetRecoValue(*universe), var->GetTrueValue(*universe), weight * weight);
-            }
           }
 
           for(auto& var: vars2D)
@@ -202,8 +177,7 @@ void LoopAndFillData( PlotUtils::ChainWrapper* data,
 
 {
   std::cout << "Starting data loop...\n";
-  // const int nEntries = data->GetEntries();
-  const int nEntries = (int)(data->GetEntries() * entries_portion);
+  const int nEntries = data->GetEntries();
   for (int i=0; i<data->GetEntries(); ++i) {
     for (auto universe : data_band) {
       universe->SetEntry(i);
@@ -230,17 +204,15 @@ void LoopAndFillData( PlotUtils::ChainWrapper* data,
 void LoopAndFillEffDenom( PlotUtils::ChainWrapper* truth,
     				std::map<std::string, std::vector<CVUniverse*> > truth_bands,
     				std::vector<Variable*> vars,
-            std::vector<Variable2D*> vars2D,
+                                std::vector<Variable2D*> vars2D,
     				PlotUtils::Cutter<CVUniverse, MichelEvent>& michelcuts,
-            PlotUtils::Model<CVUniverse, MichelEvent>& model,
-            PlotUtils::Model<CVUniverse, MichelEvent>& modelPreBDT)
+                                PlotUtils::Model<CVUniverse, MichelEvent>& model)
 {
   assert(!truth_bands["cv"].empty() && "\"cv\" error band is empty!  Could not set Model entry.");
   auto& cvUniv = truth_bands["cv"].front();
 
   std::cout << "Starting efficiency denominator loop...\n";
-  // const int nEntries = truth->GetEntries();
-  const int nEntries = (int)(truth->GetEntries() * entries_portion);
+  const int nEntries = truth->GetEntries();
   for (int i=0; i<nEntries; ++i)
   {
     if(i%1000==0) std::cout << i << " / " << nEntries << "\r" << std::flush;
@@ -249,7 +221,7 @@ void LoopAndFillEffDenom( PlotUtils::ChainWrapper* truth,
     cvUniv->SetEntry(i);
     model.SetEntry(*cvUniv, cvEvent);
     const double cvWeight = model.GetWeight(*cvUniv, cvEvent);
-    modelPreBDT.SetEntry(*cvUniv, cvEvent); // SetEntry of pre BDT model for bookkeeping -- Ziggy
+
     //=========================================
     // Systematics loop(s)
     //=========================================
@@ -265,16 +237,11 @@ void LoopAndFillEffDenom( PlotUtils::ChainWrapper* truth,
 
         if (!michelcuts.isEfficiencyDenom(*universe, cvWeight)) continue; //Weight is ignored for isEfficiencyDenom() in all but the CV universe 
         const double weight = model.GetWeight(*universe, myevent); //Only calculate the weight for events that will use it
-        double weightPreBDT(1.0);
-        if(BDTon)
-          weightPreBDT = modelPreBDT.GetWeight(*universe, myevent); // Get pre BDT weight -- 2026/2/20 Ziggy 
 
         //Fill efficiency denominator now: 
         for(auto var: vars)
         {
           var->efficiencyDenominator->FillUniverse(universe, var->GetTrueValue(*universe), weight);
-          if(BDTon)
-            var->effDenom_sum_w0w1->FillUniverse(universe, var->GetTrueValue(*universe), weight * weightPreBDT);
         }
 
         for(auto var: vars2D)
@@ -353,11 +320,7 @@ int main(const int argc, const char** argv)
 
   //Validate input.
   //I expect a data playlist file name and an MC playlist file name which is exactly 2 arguments.
-  const int nArgsExpected = 4; // 2->4 
-  // Add two more arguments -- Ziggy 2/5/2026 
-  // 1th, 2nd: files
-  // 3rd argument: category: 2 (1p0n), 3 (1pNn), 4 (2p0n), 5 (2pNn), 6 (others); default: >=3p.
-  // 4th argument: reweight on (1) or off (0)
+  const int nArgsExpected = 2;
   if(argc != nArgsExpected + 1) //argc is the size of argv.  I check for number of arguments + 1 because
                                 //argv[0] is always the path to the executable.
   {
@@ -371,8 +334,6 @@ int main(const int argc, const char** argv)
   //TODO: Look in INSTALL_DIR if files not found?
   const std::string mc_file_list = argv[2],
                     data_file_list = argv[1];
-  category = std::stoi(argv[3]);
-  BDTon = std::stoi(argv[4]); // 3rd, 4th arguments -- Ziggy
 
   //Check that necessary TTrees exist in the first file of mc_file_list and data_file_list
   std::string reco_tree_name;
@@ -393,9 +354,8 @@ int main(const int argc, const char** argv)
   PlotUtils::MinervaUniverse::SetPlaylist(options.m_plist_string); //TODO: Infer this from the files somehow?
   PlotUtils::MinervaUniverse::SetAnalysisNuPDG(14);
   PlotUtils::MinervaUniverse::SetNFluxUniverses(100);
-  PlotUtils::MinervaUniverse::SetZExpansionFaReweight(false);
-  // Set use_nonResPi_reweight false -- 2026/1/16 Ziggy
-  PlotUtils::MinervaUniverse::SetNonResPiReweight(false);
+  // PlotUtils::MinervaUniverse::SetZExpansionFaReweight(false);
+  PlotUtils::MinervaUniverse::SetZExpansionFaReweight(true); // Ziggy: v4.4.1
 
   PlotUtils::MinervaUniverse::RPAMaterials(true); 
 
@@ -404,95 +364,50 @@ int main(const int argc, const char** argv)
   PlotUtils::Cutter<CVUniverse, MichelEvent>::reco_t sidebands, preCuts;
   PlotUtils::Cutter<CVUniverse, MichelEvent>::truth_t signalDefinition, phaseSpace;
 
-  // Comment out MINERvA-101-cross-section CC numu inclusive cuts.
-  // -- Ziggy 2026/1/9
-  // const double minZ = 5980, maxZ = 8422, apothem = 850; //All in mm
-  // preCuts.emplace_back(new reco::ZRange<CVUniverse, MichelEvent>("Tracker", minZ, maxZ));
-  // preCuts.emplace_back(new reco::Apothem<CVUniverse, MichelEvent>(apothem));
-  // preCuts.emplace_back(new reco::MaxMuonAngle<CVUniverse, MichelEvent>(20.));
-  // preCuts.emplace_back(new reco::HasMINOSMatch<CVUniverse, MichelEvent>());
-  // preCuts.emplace_back(new reco::NoDeadtime<CVUniverse, MichelEvent>(1, "Deadtime"));
-  // preCuts.emplace_back(new reco::IsNeutrino<CVUniverse, MichelEvent>());
-
-  const double minZ = 5980, maxZ = 8422, apothem = 1100; // Dan uses apothem = 1100. -- Ziggy
-  
-  // Add Dan's CCQEnu selection reco cuts
-  // -- Ziggy
-  preCuts.emplace_back(new reco::PassInteractionVertexCut<CVUniverse, MichelEvent>());
-  preCuts.emplace_back(new reco::PassDeadTimeCut<CVUniverse, MichelEvent>());
-  preCuts.emplace_back(new reco::PassNuHelicityCut<CVUniverse, MichelEvent>());
-  preCuts.emplace_back(new reco::PassMultiplicityCut<CVUniverse, MichelEvent>(2)); // Pass minimum multiplicity 2. -- Ziggy
-  preCuts.emplace_back(new reco::PassImproveMichelCut<CVUniverse, MichelEvent>());
-  preCuts.emplace_back(new reco::PassExtraTracksProtonsCut<CVUniverse, MichelEvent>());
-  preCuts.emplace_back(new reco::PassNBlobsCut<CVUniverse, MichelEvent>());
-  preCuts.emplace_back(new reco::PassTrackAngleCut<CVUniverse, MichelEvent>());
-  preCuts.emplace_back(new reco::PassProtonContainmentCut<CVUniverse, MichelEvent>(apothem)); // Pass apothem value 1100.0. -- Ziggy
-  preCuts.emplace_back(new reco::PassHybridProtonNodeCut<CVUniverse, MichelEvent>(10.0)); // Pass cutval 10.0. -- Ziggy
-  
-  // Add CCQE-like Numu signal definition truth cuts
-  // -- Ziggy
+  const double minZ = 5980, maxZ = 8422, apothem = 850; //All in mm
+  preCuts.emplace_back(new reco::ZRange<CVUniverse, MichelEvent>("Tracker", minZ, maxZ));
+  preCuts.emplace_back(new reco::Apothem<CVUniverse, MichelEvent>(apothem));
+  preCuts.emplace_back(new reco::MaxMuonAngle<CVUniverse, MichelEvent>(20.));
+  preCuts.emplace_back(new reco::HasMINOSMatch<CVUniverse, MichelEvent>());
+  preCuts.emplace_back(new reco::NoDeadtime<CVUniverse, MichelEvent>(1, "Deadtime"));
+  preCuts.emplace_back(new reco::IsNeutrino<CVUniverse, MichelEvent>());
+                                                                                                                                                   
   signalDefinition.emplace_back(new truth::IsNeutrino<CVUniverse>());
   signalDefinition.emplace_back(new truth::IsCC<CVUniverse>());
-  signalDefinition.emplace_back(new truth::IsTargetCarbon<CVUniverse>()); // Require target to be Carbon -- Ziggy
-  signalDefinition.emplace_back(new truth::HasNoMeson<CVUniverse>());
-  signalDefinition.emplace_back(new truth::HasNoPhoton<CVUniverse>());
-  // Ignore under threshold proton events for now. -- Ziggy
-  if(category == 2)
-    signalDefinition.emplace_back(new truth::Is1p0nTopology<CVUniverse>()); // 1p0n selection -- Ziggy
-  else if(category == 3)
-    signalDefinition.emplace_back(new truth::Is1pNnTopology<CVUniverse>()); // 1pNn selection -- Ziggy
-  else if(category == 4)
-    signalDefinition.emplace_back(new truth::Is2p0nTopology<CVUniverse>()); // 2p0n selection -- Ziggy
-  else if(category == 5)
-    signalDefinition.emplace_back(new truth::Is2pNnTopology<CVUniverse>()); // 2pNn selection -- Ziggy
-  else if(category == 6)
-    signalDefinition.emplace_back(new truth::Is3pOthersTopology<CVUniverse>()); // >=3p selection -- Ziggy
-  else
-    signalDefinition.emplace_back(new truth::HasAbove50MeVProton<CVUniverse>()); // Use my >=50 MeV definition instead -- Ziggy
                                                                                                                                                    
-  // TODO: choose phase space and sidebands.
-  // Will keep MuonAngle phase space constraint: < 20 deg (0.349 rad).
-  // What about ZRange, Apothem, PZMuMin?
-  // Dan didn't use PZMuMin cut.
-  // We need a low energy beam binning, see this https://journals.aps.org/prd/abstract/10.1103/PhysRevD.101.092001
-  // https://arxiv.org/abs/1910.08658
-  // see supp material dpt cross-section https://journals.aps.org/prd/supplemental/10.1103/PhysRevD.101.092001
-  // -- Ziggy
   phaseSpace.emplace_back(new truth::ZRange<CVUniverse>("Tracker", minZ, maxZ));
   phaseSpace.emplace_back(new truth::Apothem<CVUniverse>(apothem));
-  // phaseSpace.emplace_back(new truth::MuonAngle<CVUniverse>(20.)); // Turn off muon angle cut for now -- 2026/1/20 Ziggy
-  // phaseSpace.emplace_back(new truth::PZMuMin<CVUniverse>(1500.));
+  phaseSpace.emplace_back(new truth::MuonAngle<CVUniverse>(20.));
+  phaseSpace.emplace_back(new truth::PZMuMin<CVUniverse>(1500.));
                                                                                                                                                    
   PlotUtils::Cutter<CVUniverse, MichelEvent> mycuts(std::move(preCuts), std::move(sidebands) , std::move(signalDefinition),std::move(phaseSpace));
 
-  std::vector<std::unique_ptr<PlotUtils::Reweighter<CVUniverse, MichelEvent>>> MnvTunev1;
-  // FluxAndCVReweighter, MINOSEfficiencyReweighter stay on -- 2026/2/19 Ziggy
-  MnvTunev1.emplace_back(new PlotUtils::FluxAndCVReweighter<CVUniverse, MichelEvent>());
-  MnvTunev1.emplace_back(new PlotUtils::MINOSEfficiencyReweighter<CVUniverse, MichelEvent>());
-  // Turn off GENIEReweighter, LowRecoil2p2hReweighter, RPAReweighter for now -- 2026/1/12 Ziggy
+  // David's default MnvTunev1:
+  // std::vector<std::unique_ptr<PlotUtils::Reweighter<CVUniverse, MichelEvent>>> MnvTunev1;
+  // MnvTunev1.emplace_back(new PlotUtils::FluxAndCVReweighter<CVUniverse, MichelEvent>());
   // MnvTunev1.emplace_back(new PlotUtils::GENIEReweighter<CVUniverse, MichelEvent>(true, false));
   // MnvTunev1.emplace_back(new PlotUtils::LowRecoil2p2hReweighter<CVUniverse, MichelEvent>());
+  // MnvTunev1.emplace_back(new PlotUtils::MINOSEfficiencyReweighter<CVUniverse, MichelEvent>());
   // MnvTunev1.emplace_back(new PlotUtils::RPAReweighter<CVUniverse, MichelEvent>());
+  // PlotUtils::Model<CVUniverse, MichelEvent> model(std::move(MnvTunev1));
 
-  // Reweight elastic FSI bug events to 0.0 -- 2026/1/26 Ziggy
-  MnvTunev1.emplace_back(new PlotUtils::ElasticFSIReweighter<CVUniverse, MichelEvent>());
-  // CCQE-like BDT reweight -- 2026/1/15 Ziggy
-  // PlotUtils::CCQELikeBDTReweighter<CVUniverse, MichelEvent>* bdt_rw = nullptr;
-  if(BDTon)
-  {
-    // bdt_rw = new PlotUtils::CCQELikeBDTReweighter<CVUniverse, MichelEvent>();
-    // MnvTunev1.emplace_back(bdt_rw);
-    MnvTunev1.emplace_back(new PlotUtils::CCQELikeBDTReweighter<CVUniverse, MichelEvent>());
-  }
+  // Ziggy's vX.Y.Z = v4.4.1 MnvTunev4:
+  std::vector<std::unique_ptr<PlotUtils::Reweighter<CVUniverse, MichelEvent>>> MnvTunev4;
+  // X = 1: default
+  MnvTunev4.emplace_back(new PlotUtils::FluxAndCVReweighter<CVUniverse, MichelEvent>()); // must have
+  MnvTunev4.emplace_back(new PlotUtils::GENIEReweighter<CVUniverse, MichelEvent>(true, false)); // NonResPion reweight
+  MnvTunev4.emplace_back(new PlotUtils::LowRecoil2p2hReweighter<CVUniverse, MichelEvent>()); // Low Recoil 2p2h reweight
+  MnvTunev4.emplace_back(new PlotUtils::MINOSEfficiencyReweighter<CVUniverse, MichelEvent>()); // must have
+  MnvTunev4.emplace_back(new PlotUtils::RPAReweighter<CVUniverse, MichelEvent>()); // RPA reweight
+  // X = 4 is the same as X = 1 but with:
+  MnvTunev4.emplace_back(new PlotUtils::RPAReweighter<CVUniverse, MichelEvent>()); // RPA reweight
+  // Y = 4:
+  MnvTunev4.emplace_back(new PlotUtils::ZExpansionReweighter<CVUniverse, MichelEvent>()); // ZExpansion reweight
+  // Z = 1:
+  MnvTunev4.emplace_back(new PlotUtils::FSIReweighter<CVUniverse, MichelEvent>()); // Elastic FSI reweight
+  PlotUtils::Model<CVUniverse, MichelEvent> model(std::move(MnvTunev4));
 
-  PlotUtils::Model<CVUniverse, MichelEvent> model(std::move(MnvTunev1));
-
-  // Make a pre-BDT model to book keep migration matrix error -- Ziggy 
-  std::vector<std::unique_ptr<PlotUtils::Reweighter<CVUniverse, MichelEvent>>> MnvTunePreBDT;
-  MnvTunePreBDT.emplace_back(new PlotUtils::FluxAndCVReweighter<CVUniverse, MichelEvent>());
-  MnvTunePreBDT.emplace_back(new PlotUtils::MINOSEfficiencyReweighter<CVUniverse, MichelEvent>());
-  MnvTunePreBDT.emplace_back(new PlotUtils::ElasticFSIReweighter<CVUniverse, MichelEvent>());
-  PlotUtils::Model<CVUniverse, MichelEvent> modelPreBDT(std::move(MnvTunePreBDT));
+    
 
   // Make a map of systematic universes
   // Leave out systematics when making validation histograms
@@ -511,163 +426,23 @@ int main(const int argc, const char** argv)
   error_bands["cv"] = {new CVUniverse(options.m_mc)};
   std::map< std::string, std::vector<CVUniverse*> > truth_bands;
   if(doSystematics) truth_bands = GetStandardSystematics(options.m_truth);
+  else{
+    std::map<std::string, std::vector<CVUniverse*> > band_flux = PlotUtils::GetFluxSystematicsMap<CVUniverse>(options.m_truth, CVUniverse::GetNFluxUniverses());
+    truth_bands.insert(band_flux.begin(), band_flux.end()); //Necessary to get cross-section later...
+  }
   truth_bands["cv"] = {new CVUniverse(options.m_truth)};
 
   std::vector<double> dansPTBins = {0, 0.075, 0.15, 0.25, 0.325, 0.4, 0.475, 0.55, 0.7, 0.85, 1, 1.25, 1.5, 2.5, 4.5},
                       dansPzBins = {1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8, 9, 10, 15, 20, 40, 60},
                       robsEmuBins = {0,1,2,3,4,5,7,9,12,15,18,22,36,50,75,100,120},
-                      // CCQEnu TKI bins -- Ziggy
-                      // Dropped Tejin's first and last bin edges: -1.00e-03, 2.02e+00. (cuz they don't matter...) -- 2026/3/12 Ziggy
-                      tejin_dptBins = {
-                        0.00e+00,  2.50e-02,  5.00e-02,  7.50e-02,  1.00e-01,
-                        1.25e-01,  1.50e-01,  1.75e-01,  2.00e-01,  2.25e-01,  2.50e-01,
-                        2.75e-01,  3.00e-01,  3.50e-01,  4.00e-01,  4.50e-01,  5.00e-01,
-                        5.50e-01,  6.00e-01,  6.50e-01,  7.00e-01,  8.00e-01,  1.00e+00,
-                        1.20e+00,  2.00e+00
-                      }, // Got this binning from PhysRevD.101.092001 supplemental materials
-                      phiAngleBins = {0,5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100},
-                      protonAngleBins = {0,10,20,30,40,50,60,70,80,90,100,110,120,130,140,150,160,170,180},
                       robsRecoilBins;
 
   const double robsRecoilBinWidth = 50; //MeV
   for(int whichBin = 0; whichBin < 100 + 1; ++whichBin) robsRecoilBins.push_back(robsRecoilBinWidth * whichBin);
 
-  // Old variables from Carlos:
-  // new Variable("pTmu", "p_{T, #mu} [GeV/c]", dansPTBins, &CVUniverse::GetMuonPT, &CVUniverse::GetMuonPTTrue),
-  // new Variable("pzmu", "p_{||, #mu} [GeV/c]", dansPzBins, &CVUniverse::GetMuonPz, &CVUniverse::GetMuonPzTrue),
-  // new Variable("Erecoil", "E_{recoil}", robsRecoilBins, &CVUniverse::GetRecoilE, &CVUniverse::Getq0True),
-  // new Variable("Emu", "E_{#mu} [GeV]", robsEmuBins, &CVUniverse::GetEmuGeV, &CVUniverse::GetElepTrueGeV),
-  // new Variable("DeltaPt", "#deltaP_{T} [GeV/c]", tejin_dptBins, &CVUniverse::GetDeltaPt, &CVUniverse::GetDeltaPtTrue),
-  // new Variable("AlphaPt", "#delta#alpha_{T} [deg]", protonAngleBins, &CVUniverse::GetAlphaT, &CVUniverse::GetAlphaTTrue),
-  // new Variable("PhiPt", "#delta#phi_{T} [deg]", phiAngleBins, &CVUniverse::GetPhiT, &CVUniverse::GetPhiTTrue),
-
-  // TODO: Need a CVU function for reco subleading proton pvec. -- Ziggy
-  // new Variable("subleading_p_px", "p_{x, #p} [GeV/c]", 30, -0.8, 0.8, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetSubleadingProtonReactionFramePxTrue),
-  // new Variable("subleading_p_py", "p_{y, #p} [GeV/c]", 30, -0.7, 1.0, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetSubleadingProtonReactionFramePyTrue),
-  // new Variable("subleading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.6, 1.0, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetSubleadingProtonReactionFramePzTrue),
-
-  // TODO: Need a CVU function for reco leading neutron pvec. -- Ziggy
-  // new Variable("leading_n_px", "p_{x, #n} [GeV/c]", 30, -0.8, 0.8, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingNeutronReactionFramePxTrue),
-  // new Variable("leading_n_py", "p_{y, #n} [GeV/c]", 30, -0.7, 1.4, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingNeutronReactionFramePyTrue),
-  // new Variable("leading_n_pz", "p_{z, #n} [GeV/c]", 30, -0.6, 3, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingNeutronReactionFramePzTrue),
-
-  // Get CCQE-like variables here, using default binning -- Ziggy
-  std::vector<Variable*> vars;
-  if (category == 2)
-  {
-    vars =
-    {
-      // special binning: 1p0n
-      new Variable("leading_p_px", "p_{x, #p} [GeV/c]", 30, -0.35, 0.35, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingProtonReactionFramePxTrue),
-      new Variable("leading_p_py", "p_{y, #p} [GeV/c]", 30, 0, 1.55, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingProtonReactionFramePyTrue),
-      new Variable("leading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.15, 2.7, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingProtonReactionFramePzTrue),
-      new Variable("sum_Tp", "T_{p} [GeV/c]", 30, 0, 2.25, &CVUniverse::GetCCQELikeTotalTpReco, &CVUniverse::GetTotalProtonTp),
-      new Variable("muon_py", "p_{y, #mu} [GeV/c]", 30, -1.7, -0.15, &CVUniverse::GetMuonReactionFramePyReco, &CVUniverse::GetMuonReactionFramePyTrue),
-      new Variable("muon_pz", "p_{z, #mu} [GeV/c]", 30, 0, 20, &CVUniverse::GetMuonPz, &CVUniverse::GetMuonPzTrue),
-      new Variable("dpt", "#deltaP_{T} [GeV/c]", 30, 0, 0.5, &CVUniverse::GetDeltaPt, &CVUniverse::GetDeltaPtTrue),
-      new Variable("dalphat", "#delta#alpha_{T} [deg]", 30, 0, 180, &CVUniverse::GetAlphaT, &CVUniverse::GetAlphaTTrue),
-      new Variable("dphit", "#delta#phi_{T} [deg]", 30, 0, 180, &CVUniverse::GetPhiT, &CVUniverse::GetPhiTTrue),
-      new Variable("Enu", "E_{#nu} [GeV/c]", 30, 0, 20, &CVUniverse::GetEnuGeV, &CVUniverse::GetEnuTrueGeV)
-    };
-  }
-  else if (category == 3)
-  {
-    vars =
-    {
-      // special binning: 1pNn
-      new Variable("leading_p_px", "p_{x, #p} [GeV/c]", 30, -0.8, 0.8, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingProtonReactionFramePxTrue),
-      new Variable("leading_p_py", "p_{y, #p} [GeV/c]", 30, -0.6, 1.4, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingProtonReactionFramePyTrue),
-      new Variable("leading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.5, 2.7, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingProtonReactionFramePzTrue),
-      new Variable("sum_Tp", "T_{p} [GeV/c]", 30, 0, 2.1, &CVUniverse::GetCCQELikeTotalTpReco, &CVUniverse::GetTotalProtonTp),
-      new Variable("muon_py", "p_{y, #mu} [GeV/c]", 30, -1.6, 0, &CVUniverse::GetMuonReactionFramePyReco, &CVUniverse::GetMuonReactionFramePyTrue),
-      new Variable("muon_pz", "p_{z, #mu} [GeV/c]", 30, 0, 21, &CVUniverse::GetMuonPz, &CVUniverse::GetMuonPzTrue),
-      new Variable("dpt", "#deltaP_{T} [GeV/c]", 30, 0, 1.5, &CVUniverse::GetDeltaPt, &CVUniverse::GetDeltaPtTrue),
-      new Variable("dalphat", "#delta#alpha_{T} [deg]", 30, 0, 180, &CVUniverse::GetAlphaT, &CVUniverse::GetAlphaTTrue),
-      new Variable("dphit", "#delta#phi_{T} [deg]", 30, 0, 180, &CVUniverse::GetPhiT, &CVUniverse::GetPhiTTrue),
-      new Variable("leading_n_px", "p_{x, #n} [GeV/c]", 30, -0.8, 0.8, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingNeutronReactionFramePxTrue),
-      new Variable("leading_n_py", "p_{y, #n} [GeV/c]", 30, -0.7, 1.4, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingNeutronReactionFramePyTrue),
-      new Variable("leading_n_pz", "p_{z, #n} [GeV/c]", 30, -0.6, 3, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingNeutronReactionFramePzTrue),
-      new Variable("Enu", "E_{#nu} [GeV/c]", 30, 0, 20, &CVUniverse::GetEnuGeV, &CVUniverse::GetEnuTrueGeV)
-    };
-  }
-  else if (category == 4)
-  {
-    vars =
-    {
-      // special binning: 2p0n
-      new Variable("leading_p_px", "p_{x, #p} [GeV/c]", 30, -0.8, 0.8, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingProtonReactionFramePxTrue),
-      new Variable("leading_p_py", "p_{y, #p} [GeV/c]", 30, -0.6, 1.5, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingProtonReactionFramePyTrue),
-      new Variable("leading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.4, 2.1, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingProtonReactionFramePzTrue),
-      new Variable("subleading_p_px", "p_{x, #p} [GeV/c]", 30, -0.8, 0.8, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetSubleadingProtonReactionFramePxTrue),
-      new Variable("subleading_p_py", "p_{y, #p} [GeV/c]", 30, -0.7, 0.9, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetSubleadingProtonReactionFramePyTrue),
-      new Variable("subleading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.55, 0.85, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetSubleadingProtonReactionFramePzTrue),
-      new Variable("sum_Tp", "T_{p} [GeV/c]", 30, 0, 1.8, &CVUniverse::GetCCQELikeTotalTpReco, &CVUniverse::GetTotalProtonTp),
-      new Variable("muon_py", "p_{y, #mu} [GeV/c]", 30, -1.5, 0, &CVUniverse::GetMuonReactionFramePyReco, &CVUniverse::GetMuonReactionFramePyTrue),
-      new Variable("muon_pz", "p_{z, #mu} [GeV/c]", 30, 0, 21, &CVUniverse::GetMuonPz, &CVUniverse::GetMuonPzTrue),
-      new Variable("dpt", "#deltaP_{T} [GeV/c]", 30, 0, 1.1, &CVUniverse::GetDeltaPt, &CVUniverse::GetDeltaPtTrue),
-      new Variable("dalphat", "#delta#alpha_{T} [deg]", 30, 0, 180, &CVUniverse::GetAlphaT, &CVUniverse::GetAlphaTTrue),
-      new Variable("dphit", "#delta#phi_{T} [deg]", 30, 0, 180, &CVUniverse::GetPhiT, &CVUniverse::GetPhiTTrue),  
-      new Variable("Enu", "E_{#nu} [GeV/c]", 30, 0, 20, &CVUniverse::GetEnuGeV, &CVUniverse::GetEnuTrueGeV)
-    };
-  }
-  else if (category == 5)
-  {
-    vars =
-    {
-      // special binning: 2pNn
-      new Variable("leading_p_px", "p_{x, #p} [GeV/c]", 30, -0.8, 0.8, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingProtonReactionFramePxTrue),
-      new Variable("leading_p_py", "p_{y, #p} [GeV/c]", 30, -0.7, 1.4, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingProtonReactionFramePyTrue),
-      new Variable("leading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.6, 3.6, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingProtonReactionFramePzTrue),
-      new Variable("subleading_p_px", "p_{x, #p} [GeV/c]", 30, -0.7, 0.7, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetSubleadingProtonReactionFramePxTrue),
-      new Variable("subleading_p_py", "p_{y, #p} [GeV/c]", 30, -0.65, 0.75, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetSubleadingProtonReactionFramePyTrue),
-      new Variable("subleading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.55, 0.75, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetSubleadingProtonReactionFramePzTrue),
-      new Variable("leading_n_px", "p_{x, #n} [GeV/c]", 30, -0.75, 0.75, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingNeutronReactionFramePxTrue),
-      new Variable("leading_n_py", "p_{y, #n} [GeV/c]", 30, -0.65, 1.4, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingNeutronReactionFramePyTrue),
-      new Variable("leading_n_pz", "p_{z, #n} [GeV/c]", 30, -0.6, 2.8, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingNeutronReactionFramePzTrue),
-      new Variable("sum_Tp", "T_{p} [GeV/c]", 30, 0, 3.0, &CVUniverse::GetCCQELikeTotalTpReco, &CVUniverse::GetTotalProtonTp),
-      new Variable("muon_py", "p_{y, #mu} [GeV/c]", 30, -1.55, 0, &CVUniverse::GetMuonReactionFramePyReco, &CVUniverse::GetMuonReactionFramePyTrue),
-      new Variable("muon_pz", "p_{z, #mu} [GeV/c]", 30, 0, 21, &CVUniverse::GetMuonPz, &CVUniverse::GetMuonPzTrue),
-      new Variable("dpt", "#deltaP_{T} [GeV/c]", 30, 0, 1.65, &CVUniverse::GetDeltaPt, &CVUniverse::GetDeltaPtTrue),
-      new Variable("dalphat", "#delta#alpha_{T} [deg]", 30, 0, 180, &CVUniverse::GetAlphaT, &CVUniverse::GetAlphaTTrue),
-      new Variable("dphit", "#delta#phi_{T} [deg]", 30, 0, 180, &CVUniverse::GetPhiT, &CVUniverse::GetPhiTTrue),
-      new Variable("Enu", "E_{#nu} [GeV/c]", 30, 0, 20, &CVUniverse::GetEnuGeV, &CVUniverse::GetEnuTrueGeV)
-    };
-  }
-  else if (category == 6)
-  {
-    vars =
-    {
-      // special binning: others
-      new Variable("leading_p_px", "p_{x, #p} [GeV/c]", 30, -1, 1, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingProtonReactionFramePxTrue),
-      new Variable("leading_p_py", "p_{y, #p} [GeV/c]", 30, -0.8, 1.5, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingProtonReactionFramePyTrue),
-      new Variable("leading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.6, 4, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingProtonReactionFramePzTrue),
-      new Variable("sum_Tp", "T_{p} [GeV/c]", 30, 0, 4, &CVUniverse::GetCCQELikeTotalTpReco, &CVUniverse::GetTotalProtonTp),
-      new Variable("muon_py", "p_{y, #mu} [GeV/c]", 30, -1.7, -0.1, &CVUniverse::GetMuonReactionFramePyReco, &CVUniverse::GetMuonReactionFramePyTrue),
-      new Variable("muon_pz", "p_{z, #mu} [GeV/c]", 30, 0, 20, &CVUniverse::GetMuonPz, &CVUniverse::GetMuonPzTrue),
-      new Variable("dpt", "#deltaP_{T} [GeV/c]", 30, 0, 1.8, &CVUniverse::GetDeltaPt, &CVUniverse::GetDeltaPtTrue),
-      new Variable("dalphat", "#delta#alpha_{T} [deg]", 30, 0, 180, &CVUniverse::GetAlphaT, &CVUniverse::GetAlphaTTrue),
-      new Variable("dphit", "#delta#phi_{T} [deg]", 30, 0, 180, &CVUniverse::GetPhiT, &CVUniverse::GetPhiTTrue),
-      new Variable("Enu", "E_{#nu} [GeV/c]", 30, 0, 20, &CVUniverse::GetEnuGeV, &CVUniverse::GetEnuTrueGeV)
-    };
-  }
-  else 
-  {
-    vars =
-    {
-      // Specialized binning: all >=3p categories 
-      // new Variable("leading_p_px", "p_{x, #p} [GeV/c]", 30, -0.8, 0.8, &CVUniverse::GetLeadingProtonReactionFramePxReco, &CVUniverse::GetLeadingProtonReactionFramePxTrue),
-      // new Variable("leading_p_py", "p_{y, #p} [GeV/c]", 30, -0.7, 1.5, &CVUniverse::GetLeadingProtonReactionFramePyReco, &CVUniverse::GetLeadingProtonReactionFramePyTrue),
-      // new Variable("leading_p_pz", "p_{z, #p} [GeV/c]", 30, -0.5, 3, &CVUniverse::GetLeadingProtonReactionFramePzReco, &CVUniverse::GetLeadingProtonReactionFramePzTrue),
-      // new Variable("sum_Tp", "T_{p} [GeV/c]", 30, 0, 3, &CVUniverse::GetCCQELikeTotalTpReco, &CVUniverse::GetTotalProtonTp),
-      // new Variable("muon_py", "p_{y, #mu} [GeV/c]", 30, -1.7, -0.1, &CVUniverse::GetMuonReactionFramePyReco, &CVUniverse::GetMuonReactionFramePyTrue),
-      // new Variable("muon_pz", "p_{z, #mu} [GeV/c]", 30, 0, 20, &CVUniverse::GetMuonPz, &CVUniverse::GetMuonPzTrue),
-      // new Variable("dpt", "#deltaP_{T} [GeV/c]", 30, 0, 1.55, &CVUniverse::GetDeltaPt, &CVUniverse::GetDeltaPtTrue),
-      new Variable("dpt_cai", "#deltaP_{T,cai} [GeV/c]", tejin_dptBins, &CVUniverse::GetDeltaPt, &CVUniverse::GetDeltaPtTrue),
-      // new Variable("dalphat", "#delta#alpha_{T} [deg]", 30, 0, 180, &CVUniverse::GetAlphaT, &CVUniverse::GetAlphaTTrue),
-      // new Variable("dphit", "#delta#phi_{T} [deg]", 30, 0, 180, &CVUniverse::GetPhiT, &CVUniverse::GetPhiTTrue),
-      // new Variable("Enu", "E_{#nu} [GeV/c]", 30, 0, 20, &CVUniverse::GetEnuGeV, &CVUniverse::GetEnuTrueGeV)
-    };
-  }
+  std::vector<Variable*> vars = {
+    new Variable("pTmu", "p_{T, #mu} [GeV/c]", dansPTBins, &CVUniverse::GetMuonPT, &CVUniverse::GetMuonPTTrue),
+  };
 
   std::vector<Variable2D*> vars2D;
   if(doCCQENuValidation)
@@ -698,10 +473,9 @@ int main(const int argc, const char** argv)
   try
   {
     CVUniverse::SetTruth(false);
-    // LoopAndFillEventSelection(options.m_mc, error_bands, vars, vars2D, studies, mycuts, model);
-    LoopAndFillEventSelection(options.m_mc, error_bands, vars, vars2D, studies, mycuts, model, modelPreBDT); // pass modelPreBDT
+    LoopAndFillEventSelection(options.m_mc, error_bands, vars, vars2D, studies, mycuts, model);
     CVUniverse::SetTruth(true);
-    LoopAndFillEffDenom(options.m_truth, truth_bands, vars, vars2D, mycuts, model, modelPreBDT); // pass modelPreBDT
+    LoopAndFillEffDenom(options.m_truth, truth_bands, vars, vars2D, mycuts, model);
     options.PrintMacroConfiguration(argv[0]);
     std::cout << "MC cut summary:\n" << mycuts << "\n";
     mycuts.resetStats();
@@ -711,21 +485,7 @@ int main(const int argc, const char** argv)
     std::cout << "Data cut summary:\n" << mycuts << "\n";
 
     //Write MC results
-    // TFile* mcOutDir = TFile::Open(MC_OUT_FILE_NAME, "RECREATE");
-    // Use CCQE-like category name. -- Ziggy 2/6/2026
-    TFile* mcOutDir;
-    if (category == 2)
-      mcOutDir = TFile::Open(("outMC_1p0n_BDT" + std::to_string(BDTon) + ".root").c_str(), "RECREATE");
-    else if (category == 3)
-      mcOutDir = TFile::Open(("outMC_1pNn_BDT" + std::to_string(BDTon) + ".root").c_str(), "RECREATE");
-    else if (category == 4)
-      mcOutDir = TFile::Open(("outMC_2p0n_BDT" + std::to_string(BDTon) + ".root").c_str(), "RECREATE");
-    else if (category == 5)
-      mcOutDir = TFile::Open(("outMC_2pNn_BDT" + std::to_string(BDTon) + ".root").c_str(), "RECREATE");
-    else if (category == 6)
-      mcOutDir = TFile::Open(("outMC_others_BDT" + std::to_string(BDTon) + ".root").c_str(), "RECREATE");
-    else
-      mcOutDir = TFile::Open(("outMC_combined_BDT" + std::to_string(BDTon) + ".root").c_str(), "RECREATE");
+    TFile* mcOutDir = TFile::Open(MC_OUT_FILE_NAME, "RECREATE");
     if(!mcOutDir)
     {
       std::cerr << "Failed to open a file named " << MC_OUT_FILE_NAME << " in the current directory for writing histograms.\n";
@@ -767,20 +527,6 @@ int main(const int argc, const char** argv)
     dataPOT->Write();
 
     std::cout << "Success" << std::endl;
-
-    // // Print total weights of CCQE-like categories -- Ziggy 2/6/2026 
-    // if(BDTon)
-    // {
-    //   std::cout << "BDT reweight total weights: ";
-    //   for (double w : bdt_rw->GetTotalWeights())
-    //     std::cout << w << " ";
-    //   std::cout << std::endl;
-    //   std::cout << "BDT reweight number of events: ";
-    //   for (int n : bdt_rw->GetnCCQELikeEvents())
-    //     std::cout << n << " ";
-    //   std::cout << std::endl;
-    // }
-
   }
   catch(const ROOT::exception& e)
   {
